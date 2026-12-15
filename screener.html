@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Bybit Short Screener</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 20px; background: #111; color: #eee; }
+    button { padding: 10px 16px; font-size: 14px; cursor: pointer; margin-bottom: 14px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border: 1px solid #333; padding: 8px; text-align: left; }
+    th { background: #1e1e1e; }
+    .sig { color: #ff6b6b; font-weight: bold; }
+    .near { color: #ffd43b; }
+  </style>
+</head>
+<body>
+  <h2>Bybit Linear Short Screener (6 условий)</h2>
+  <button onclick="runScreener()">Обновить данные</button>
+  <div id="status">Нажмите «Обновить данные».</div>
+  <table id="tbl" style="display:none; margin-top:12px;">
+    <thead>
+      <tr>
+        <th>Монета</th>
+        <th>Цена</th>
+        <th>Оборот 24ч ($M)</th>
+        <th>24ч (%)</th>
+        <th>1. &gt;8%</th>
+        <th>2. RSI&gt;65</th>
+        <th>3. &lt;EMA20</th>
+        <th>4. Объём</th>
+        <th>5. Красная</th>
+        <th>6. Фандинг</th>
+        <th>Баллы</th>
+        <th>Статус</th>
+      </tr>
+    </thead>
+    <tbody></tbody>
+  </table>
+
+  <script>
+    function calcRSI(closes, period = 14) {
+      if (closes.length <= period) return 50;
+      let gains = 0, losses = 0;
+      for (let i = closes.length - period; i < closes.length; i++) {
+        const diff = closes[i] - closes[i - 1];
+        if (diff >= 0) gains += diff;
+        else losses -= diff;
+      }
+      if (losses === 0) return 100;
+      const rs = (gains / period) / (losses / period);
+      return 100 - (100 / (1 + rs));
+    }
+
+    function calcEMA(closes, period = 20) {
+      const k = 2 / (period + 1);
+      let ema = closes[0];
+      for (let i = 1; i < closes.length; i++) {
+        ema = closes[i] * k + ema * (1 - k);
+      }
+      return ema;
+    }
+
+    async function runScreener() {
+      const statusEl = document.getElementById('status');
+      const tbl = document.getElementById('tbl');
+      const tbody = tbl.querySelector('tbody');
+      statusEl.textContent = 'Загрузка тикеров Bybit...';
+      tbody.innerHTML = '';
+
+      try {
+        const tRes = await fetch('https://api.bybit.com/v5/market/tickers?category=linear');
+        const tData = await tRes.json();
+        if (tData.retCode !== 0) throw new Error(tData.retMsg);
+
+        const coins = tData.result.list
+          .filter(x => x.symbol.endsWith('USDT') && parseFloat(x.turnover24h) > 50000000)
+          .sort((a, b) => parseFloat(b.price24hPcnt) - parseFloat(a.price24hPcnt))
+          .slice(0, 25);
+
+        const rows = [];
+        for (const coin of coins) {
+          try {
+            const symbol = coin.symbol;
+            const kRes = await fetch(`https://api.bybit.com/v5/market/kline?category=linear&symbol=${symbol}&interval=60&limit=30`);
+            const kData = await kRes.json();
+            if (kData.retCode !== 0) continue;
+
+            const candles = (kData.result.list || []).slice().reverse();
+            if (candles.length < 22) continue;
+
+            const closes = candles.map(c => parseFloat(c[4]));
+            const opens = candles.map(c => parseFloat(c[1]));
+            const volumes = candles.map(c => parseFloat(c[5]));
+
+            const price = parseFloat(coin.lastPrice);
+            const turnoverM = Math.round(parseFloat(coin.turnover24h) / 1e6);
+            const change24h = +(parseFloat(coin.price24hPcnt) * 100).toFixed(2);
+            const fundingRate = parseFloat(coin.fundingRate || 0);
+
+            const rsi = calcRSI(closes, 14);
+            const ema20 = calcEMA(closes, 20);
+            const avgVol = volumes.slice(-21, -1).reduce((a, b) => a + b, 0) / 20;
+            const lastVol = volumes[volumes.length - 1];
+            const lastClose = closes[closes.length - 1];
+            const lastOpen = opens[opens.length - 1];
+
+            const c1 = change24h > 8 ? 1 : 0;
+            const c2 = rsi > 65 ? 1 : 0;
+            const c3 = lastClose < ema20 ? 1 : 0;
+            const c4 = lastVol > avgVol * 1.5 ? 1 : 0;
+            const c5 = lastClose < lastOpen ? 1 : 0;
+            const c6 = fundingRate > 0.0001 ? 1 : 0;
+
+            const score = c1 + c2 + c3 + c4 + c5 + c6;
+            const status = score >= 5 ? 'СИГНАЛ SHORT' : (score >= 4 ? 'Близько' : 'Чекаємо');
+
+            rows.push({ symbol, price, turnoverM, change24h, c1, c2, c3, c4, c5, c6, score, status });
+          } catch (_) {}
+        }
+
+        rows.sort((a, b) => b.score - a.score || b.change24h - a.change24h);
+
+        for (const r of rows) {
+          const tr = document.createElement('tr');
+          const cls = r.score >= 5 ? 'sig' : (r.score >= 4 ? 'near' : '');
+          tr.innerHTML = `
+            <td>${r.symbol}</td>
+            <td>${r.price}</td>
+            <td>${r.turnoverM}</td>
+            <td>${r.change24h}%</td>
+            <td>${r.c1}</td>
+            <td>${r.c2}</td>
+            <td>${r.c3}</td>
+            <td>${r.c4}</td>
+            <td>${r.c5}</td>
+            <td>${r.c6}</td>
+            <td><b>${r.score}/6</b></td>
+            <td class="${cls}">${r.status}</td>
+          `;
+          tbody.appendChild(tr);
+        }
+
+        tbl.style.display = 'table';
+        statusEl.textContent = `Готово. Обработано монет: ${rows.length}`;
+      } catch (err) {
+        statusEl.textContent = 'Ошибка загрузки: ' + err.message;
+      }
+    }
+  </script>
+</body>
+</html>
+

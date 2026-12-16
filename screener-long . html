@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bybit Linear Long Screener</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 16px;
+      background: #111;
+      color: #eee;
+    }
+    h2 {
+      margin: 0 0 12px;
+      font-size: 20px;
+    }
+    button {
+      padding: 10px 16px;
+      font-size: 14px;
+      font-weight: bold;
+      cursor: pointer;
+      background: #1e8e5a;
+      color: #fff;
+      border: none;
+      border-radius: 6px;
+      margin-bottom: 12px;
+    }
+    button:hover {
+      background: #25a56a;
+    }
+    #status {
+      margin-bottom: 12px;
+      color: #bbb;
+      font-size: 14px;
+    }
+    .table-wrap {
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      background: #181818;
+    }
+    th, td {
+      border: 1px solid #333;
+      padding: 8px;
+      text-align: left;
+      white-space: nowrap;
+    }
+    th {
+      background: #1e1e1e;
+    }
+    .sig {
+      color: #4ade80;
+      font-weight: bold;
+    }
+    .near {
+      color: #ffd43b;
+    }
+  </style>
+</head>
+<body>
+  <h2>Bybit Linear Long Screener (6 условий)</h2>
+  <button onclick="runScreener()">обновить данные</button>
+  <div id="status">Нажмите «обновить данные».</div>
+  <div class="table-wrap">
+    <table id="tbl" style="display:none; margin-top:12px;">
+      <thead>
+        <tr>
+          <th>Пара</th>
+          <th>Баллы (0–6)</th>
+          <th>Цена</th>
+          <th>24h Vol ($M)</th>
+          <th>24h Изм. (%)</th>
+          <th>Funding (%)</th>
+          <th>Позиция к 24h Low (%)</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <script>
+    const MIN_TURNOVER_24H = 50_000_000;
+
+    async function runScreener() {
+      const statusEl = document.getElementById('status');
+      const tblEl = document.getElementById('tbl');
+      const tbodyEl = document.getElementById('tbody');
+
+      statusEl.textContent = 'Загружаем данные Bybit Linear...';
+      tblEl.style.display = 'none';
+      tbodyEl.innerHTML = '';
+
+      try {
+        const res = await fetch('https://api.bybit.com/v5/market/tickers?category=linear');
+        const data = await res.json();
+
+        if (!data || data.retCode !== 0 || !Array.isArray(data.result?.list)) {
+          throw new Error(data?.retMsg || 'Некорректный ответ API Bybit');
+        }
+
+        const filtered = data.result.list
+          .filter(item =>
+            item.symbol.endsWith('USDT') &&
+            Number(item.turnover24h || 0) >= MIN_TURNOVER_24H
+          )
+          .map(item => {
+            const lastPrice = Number(item.lastPrice || 0);
+            const high24h = Number(item.highPrice24h || lastPrice);
+            const low24h = Number(item.lowPrice24h || lastPrice);
+            const price24hPcnt = Number(item.price24hPcnt || 0) * 100;
+            const fundingRate = Number(item.fundingRate || 0) * 100;
+            const turnoverM = Number(item.turnover24h || 0) / 1_000_000;
+            const range24h = Math.max(high24h - low24h, 1e-12);
+            const posFromLowPct = ((lastPrice - low24h) / range24h) * 100;
+
+            // 6 условий для лонг-контекста (базовая модель — легко настроить под ваши критерии)
+            let score = 0;
+            if (turnoverM >= 50) score += 1;
+            if (turnoverM >= 150) score += 1;
+            if (price24hPcnt > 0) score += 1;
+            if (price24hPcnt >= 5) score += 1;
+            if (fundingRate <= 0) score += 1;
+            if (posFromLowPct <= 35) score += 1;
+
+            return {
+              symbol: item.symbol,
+              score,
+              lastPrice,
+              turnoverM,
+              price24hPcnt,
+              fundingRate,
+              posFromLowPct
+            };
+          })
+          .sort((a, b) => b.score - a.score || b.turnoverM - a.turnoverM);
+
+        tbodyEl.innerHTML = filtered.map(row => {
+          const scoreClass = row.score >= 5 ? 'sig' : (row.score >= 3 ? 'near' : '');
+          return `
+            <tr>
+              <td>${row.symbol}</td>
+              <td class="${scoreClass}">${row.score} / 6</td>
+              <td>${row.lastPrice}</td>
+              <td>${row.turnoverM.toFixed(1)}</td>
+              <td>${row.price24hPcnt >= 0 ? '+' : ''}${row.price24hPcnt.toFixed(2)}%</td>
+              <td>${row.fundingRate.toFixed(4)}%</td>
+              <td>${row.posFromLowPct.toFixed(1)}%</td>
+            </tr>
+          `;
+        }).join('');
+
+        tblEl.style.display = 'table';
+        statusEl.textContent = `Готово: найдено ${filtered.length} пар с оборотом ≥ $50M (обновлено ${new Date().toLocaleTimeString()}).`;
+      } catch (err) {
+        statusEl.textContent = `Ошибка загрузки: ${err.message}`;
+      }
+    }
+  </script>
+</body>
+</html>
+
